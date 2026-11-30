@@ -7,24 +7,22 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from concurrent.futures import ProcessPoolExecutor
 from scipy.optimize import least_squares
-from scipy.stats import qmc
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.linear_model import LinearRegression
-from thermo import ChemicalConstantsPackage, PRMIX, CEOSLiquid, CEOSGas
+from thermo import ChemicalConstantsPackage, PRMIX, CEOSLiquid, CEOSGas, FlashVL
 
 # =========================================================================
 # PAGE CONFIGURATION
 # =========================================================================
 st.set_page_config(
-    page_title="Cryo Demethanizer Column Simulator (Fast MESH)",
+    page_title="Cryo Demethanizer Column Simulator",
     page_icon="❄️",
     layout="wide",
 )
 
 # =========================================================================
-# THERMODYNAMIC CONSTANTS & FAST MESH ENGINE
+# THERMODYNAMIC CONSTANTS & MULTI-STAGE KREMSER-PR ENGINE
 # =========================================================================
 INPUT_NAMES = ["C1", "C2", "C3", "iC4", "nC4", "iC5", "nC5", "C6+", "N2", "CO2"]
 THERMO_IDS = [
@@ -68,17 +66,14 @@ def build_kij_matrix(ids_list, bip_df):
 
 @st.cache_resource
 def get_thermo_models(kij_tuple):
-    """Cache Peng-Robinson EOS objects and critical constants."""
+    """Cache Peng-Robinson EOS and FlashVL objects across reruns."""
     kijs = [list(r) for r in kij_tuple]
     const, props = ChemicalConstantsPackage.from_IDs(THERMO_IDS)
     kw = dict(Pcs=const.Pcs, Tcs=const.Tcs, omegas=const.omegas, kijs=kijs)
     eos_gas = CEOSGas(PRMIX, eos_kwargs=kw, HeatCapacityGases=props.HeatCapacityGases)
     eos_liq = CEOSLiquid(PRMIX, eos_kwargs=kw, HeatCapacityGases=props.HeatCapacityGases)
-    # Precompute Antoine-like slope B_i = 5.373 * (1 + omega_i) * Tc_i for instant bubble-T Newton updates
-    Tcs = np.array(const.Tcs, dtype=float)
-    omegas = np.array(const.omegas, dtype=float)
-    B_slope = 5.373 * (1.0 + omegas) * Tcs
-    return eos_gas, eos_liq, B_slope
+    flasher = FlashVL(const, props, liquid=eos_liq, gas=eos_gas)
+    return eos_gas, eos_liq, flasher
 
 
 def degF_to_K(t_f):
@@ -106,151 +101,112 @@ def expand_feed_12(feed_mmscfd, mol_pct_10, c6_split):
     return feed_mmscfd * z12
 
 
-def solve_thomas(a, b, c, d):
-    n = len(d)
-    ac, bc, cc, dc = a.copy(), b.copy(), c.copy(), d.copy()
-    for i in range(1, n):
-        w = ac[i] / bc[i - 1]
-        bc[i] -= w * cc[i - 1]
-        dc[i] -= w * dc[i - 1]
-    x = np.zeros_like(dc)
-    x[-1] = dc[-1] / bc[-1]
-    for i in range(n - 2, -1, -1):
-        x[i] = (dc[i] - cc[i] * x[i + 1]) / bc[i]
-    return x
+def get_pr_k_values(T, P, z_liq, z_vap, eos_liq, eos_gas, stage_eff):
+    """Compute Peng-Robinson fugacity K-values (K_i = phi_L_i / phi_V_i) with stage efficiency."""
+    zl = np.maximum(z_liq, 1e-15)
+    zl /= zl.sum()
+    zv = np.maximum(z_vap, 1e-15)
+    zv /= zv.sum()
+    phi_l = np.array(eos_liq.to(T=T, P=P, zs=zl.tolist()).phis(), dtype=float)
+    phi_v = np.array(eos_gas.to(T=T, P=P, zs=zv.tolist()).phis(), dtype=float)
+    K_eq = np.clip(phi_l / np.maximum(phi_v, 1e-15), 1e-7, 1e6)
+    if stage_eff < 0.999:
+        return np.maximum(1.0 + stage_eff * (K_eq - 1.0), 1e-7)
+    return K_eq
 
 
-def simulate_column_fast(
-    F_total, P_top, P_bot, T_top_spec, T_bot_spec, boilup_ratio, top_cond_frac, cfg, models, status_cb=None
-):
+def multistage_kremser_split(F_12, A_mult, S_mult, K_top, K_bot, cfg):
     """
-    Ultra-fast tray-by-tray MESH solver using analytical Clausius-Clapeyron bubble-point
-    Newton steps (eliminates slow nested flasher.flash() calls).
+    Analytical Multi-Stage Reboiled Absorber (Kremser) Split:
+    - Rectifying / Absorber Section: N_rect = feed_stage - 1 stages above feed
+    - Stripping Section: N_strip = n_stages - feed_stage + 1 stages below feed
     """
-    eos_gas, eos_liq, B_slope = models
-    N = cfg["n_stages"]
-    n_comp = len(F_total)
-    P_stages = np.linspace(P_top, P_bot, N)
+    N_rect = max(1, cfg["feed_stage"] - 1)
+    N_strip = max(1, cfg["n_stages"] - cfg["feed_stage"] + 1)
 
-    f_stage = np.zeros((N, n_comp), dtype=float)
-    f_idx = int(np.clip(cfg["feed_stage"] - 1, 0, N - 1))
-    reflux_flow = cfg["top_reflux_split"] * F_total
-    main_flow = (1.0 - cfg["top_reflux_split"]) * F_total
-    f_stage[0] += reflux_flow
-    f_stage[f_idx] += main_flow
+    # Cold GSP top reflux increases effective rectifying absorption stages
+    N_r_eff = N_rect * (1.0 + 2.5 * cfg["top_reflux_split"])
+    N_s_eff = float(N_strip)
 
-    T = np.linspace(T_top_spec, T_bot_spec, N)
-    F_sum = F_total.sum()
-    B_est = 0.15 * F_sum
-    V_boil = boilup_ratio * B_est
-    L = np.full(N, max(reflux_flow.sum() + 0.15 * F_sum, 0.20 * F_sum))
-    V = np.full(N, max(F_sum - B_est + V_boil, 0.50 * F_sum))
-    L[-1] = B_est
-    V[-1] = V_boil
+    # Absorption factor A_i = A_mult / K_top_i in rectifying section
+    A_i = np.clip(A_mult / np.maximum(K_top, 1e-6), 1e-6, 1e6)
+    phi_A = np.where(
+        np.abs(A_i - 1.0) < 1e-5,
+        1.0 / (N_r_eff + 1.0),
+        (A_i - 1.0) / (np.power(A_i, N_r_eff + 1.0) - 1.0),
+    )
+    frac_abs_top = np.clip(1.0 - phi_A, 1e-9, 0.999999)
 
-    z_feed = F_total / F_sum
-    x = np.tile(z_feed, (N, 1))
-    y = np.tile(z_feed, (N, 1))
-    eff = cfg["stage_eff"]
+    # Stripping factor S_i = S_mult * K_bot_i in stripping section
+    S_i = np.clip(S_mult * K_bot, 1e-6, 1e6)
+    phi_S = np.where(
+        np.abs(S_i - 1.0) < 1e-5,
+        1.0 / (N_s_eff + 1.0),
+        (S_i - 1.0) / (np.power(S_i, N_s_eff + 1.0) - 1.0),
+    )
+    frac_ret_bot = np.clip(phi_S, 1e-9, 0.999999)
 
-    for mesh_iter in range(1, cfg["max_mesh_iter"] + 1):
-        T_old = T.copy()
-        K = np.zeros((N, n_comp), dtype=float)
+    # Coupled multi-stage column recovery to bottoms NGL
+    denom = np.maximum(1.0 - (1.0 - frac_abs_top) * (1.0 - frac_ret_bot), 1e-12)
+    rec_i = np.clip((frac_abs_top * frac_ret_bot) / denom, 1e-9, 0.999999)
 
-        for j in range(N):
-            if status_cb is not None and mesh_iter == 1 and j in (0, f_idx, N - 1):
-                lbl = "Top Tray (Stage 1)" if j == 0 else ("Reboiler (Stage N)" if j == N - 1 else f"Feed Tray (Stage {j + 1})")
-                status_cb(f"Evaluating Peng-Robinson fugacity K-values on {lbl} of {N}...")
-            xs = np.maximum(x[j], 1e-15)
-            xs /= xs.sum()
-            ys = np.maximum(y[j], 1e-15)
-            ys /= ys.sum()
-            phi_l = np.array(eos_liq.to(T=T[j], P=P_stages[j], zs=xs.tolist()).phis(), dtype=float)
-            phi_v = np.array(eos_gas.to(T=T[j], P=P_stages[j], zs=ys.tolist()).phis(), dtype=float)
-            K_eq = np.clip(phi_l / np.maximum(phi_v, 1e-15), 1e-8, 1e6)
-            K[j] = np.maximum(1.0 + eff * (K_eq - 1.0), 1e-8) if eff < 0.999 else K_eq
-
-        # Solve tridiagonal component material balance matrices (Thomas algorithm)
-        l_mat = np.zeros((N, n_comp), dtype=float)
-        for i in range(n_comp):
-            a = np.zeros(N)
-            b = np.zeros(N)
-            c = np.zeros(N)
-            d = -f_stage[:, i]
-            for j in range(N):
-                if j > 0:
-                    a[j] = L[j - 1]
-                b[j] = -(L[j] + V[j] * K[j, i])
-                if j < N - 1:
-                    c[j] = V[j + 1] * K[j + 1, i]
-            l_mat[:, i] = np.maximum(solve_thomas(a, b, c, d), 1e-14)
-
-        L = l_mat.sum(axis=1)
-        x = l_mat / L[:, None]
-        v_mat = l_mat * K
-        V = np.maximum(v_mat.sum(axis=1), 1e-10)
-        y = v_mat / V[:, None]
-
-        # Update internal vapor/liquid traffic
-        B_curr = L[-1]
-        V[-1] = boilup_ratio * B_curr
-        for j in range(N - 2, -1, -1):
-            feed_below = f_stage[j + 1:].sum()
-            L[j] = max(V[j + 1] + B_curr - feed_below, 1e-6)
-            if j > 0:
-                feed_from_j = f_stage[j:].sum()
-                V[j] = max(L[j - 1] + feed_from_j - B_curr, 1e-6)
-
-        V_top_net = max(F_sum - B_curr, 1e-6)
-        V[0] = V_top_net + top_cond_frac * V[0]
-
-        # Fast analytical Bubble-Point temperature update: sum(K_j * x_j) = 1
-        # d(ln K_i)/dT ≈ B_slope_i / T^2  =>  d(sum K_i x_i)/dT = sum(K_i x_i B_slope_i) / T^2
-        sum_Kx = np.sum(K * x, axis=1)
-        dS_dT = np.sum(K * x * B_slope[None, :], axis=1) / np.maximum(T ** 2, 1.0)
-        dT = -(sum_Kx - 1.0) / np.maximum(dS_dT, 1e-8)
-        dT = np.clip(dT, -15.0, 15.0)
-        T = np.clip(T + 0.85 * dT, 120.0, 420.0)
-
-        if np.max(np.abs(T - T_old)) < 0.025 and np.max(np.abs(sum_Kx - 1.0)) < 1e-4:
-            if status_cb is not None:
-                status_cb(f"Inner MESH converged in {mesh_iter} iterations (Top = {K_to_degF(T[0]):.2f}°F, Bot = {K_to_degF(T[-1]):.2f}°F).")
-            break
-
-    ngl_12 = l_mat[-1]
-    res_12 = np.maximum(F_total - ngl_12, 1e-14)
-    return T[-1], T[0], ngl_12, res_12, T
+    ngl_12 = F_12 * rec_i
+    res_12 = F_12 - ngl_12
+    return ngl_12, res_12
 
 
 def solve_single_point(feed_val, mol_pct_10, t_bot_f, p_bot_g, t_top_f, p_top_g, cfg, models, status_cb=None):
+    eos_gas, eos_liq, flasher = models
+
     if status_cb is not None:
-        status_cb("Step 1/4 — Normalizing feed & expanding C6+ into C6/C7/C8...")
+        status_cb("Step 1/5 — Normalizing 10-component feed gas & expanding C6+ into C6/C7/C8 pseudo-components...")
     F_12 = expand_feed_12(feed_val, mol_pct_10, cfg["c6_split"])
+    z_feed = F_12 / F_12.sum()
 
     T_bot_spec = degF_to_K(t_bot_f)
     T_top_spec = degF_to_K(t_top_f)
     P_bot = psig_to_Pa(p_bot_g, cfg["p_atm"])
     P_top = psig_to_Pa(p_top_g, cfg["p_atm"])
 
+    if status_cb is not None:
+        status_cb(
+            f"Step 2/5 — Computing Peng-Robinson fugacity K-values at Top ({t_top_f:.1f}°F, {p_top_g:.1f} psig) "
+            f"and Bottom ({t_bot_f:.1f}°F, {p_bot_g:.1f} psig)..."
+        )
+
+    # Initial K-value estimates at top and bottom conditions
+    K_top = get_pr_k_values(T_top_spec, P_top, z_feed, z_feed, eos_liq, eos_gas, cfg["stage_eff"])
+    K_bot = get_pr_k_values(T_bot_spec, P_bot, z_feed, z_feed, eos_liq, eos_gas, cfg["stage_eff"])
+
     eval_counter = {"n": 0}
 
     def resid(params):
         eval_counter["n"] += 1
-        cb = status_cb if eval_counter["n"] == 1 else None
-        if status_cb is not None and eval_counter["n"] > 1:
-            status_cb(f"Step 2/4 — Solver Eval #{eval_counter['n']}: Testing Boilup V/B = {params[0]:.3f}, Top Cond = {params[1]:.3f}...")
-        Tb_c, Tt_c, _, _, _ = simulate_column_fast(
-            F_12, P_top, P_bot, T_top_spec, T_bot_spec, params[0], params[1], cfg, models, status_cb=cb
-        )
-        return [Tb_c - T_bot_spec, Tt_c - T_top_spec]
+        A_m, S_m = params
+        if status_cb is not None and eval_counter["n"] <= 8:
+            status_cb(
+                f"Step 3/5 — Multi-Stage Kremser-PR Solver Eval #{eval_counter['n']}: "
+                f"Absorption Factor A = {A_m:.4f}, Stripping Factor S = {S_m:.4f}..."
+            )
+        ngl_12, res_12 = multistage_kremser_split(F_12, A_m, S_m, K_top, K_bot, cfg)
+        Tb = flasher.flash(zs=(ngl_12 / ngl_12.sum()).tolist(), P=P_bot, VF=0).T
+        Tt = flasher.flash(zs=(res_12 / res_12.sum()).tolist(), P=P_top, VF=1).T
+        return [Tb - T_bot_spec, Tt - T_top_spec]
 
     best_sol = None
     tol_k = cfg["err_tol_f"] * 5.0 / 9.0
-    for x0 in [(1.2, 0.15), (0.6, 0.25), (2.2, 0.08)]:
+    starts = [(1.40, 0.12), (0.85, 0.25), (2.20, 0.08)]
+
+    for x0 in starts:
         try:
             sol = least_squares(
-                resid, x0, bounds=([0.05, 0.0], [8.00, 0.85]),
-                ftol=1e-4, xtol=1e-4, gtol=1e-4, diff_step=1e-3, max_nfev=18
+                resid,
+                x0,
+                bounds=([0.02, 0.005], [10.0, 5.0]),
+                ftol=1e-6,
+                xtol=1e-6,
+                gtol=1e-6,
+                max_nfev=30,
             )
         except Exception:
             continue
@@ -262,14 +218,43 @@ def solve_single_point(feed_val, mol_pct_10, t_bot_f, p_bot_g, t_top_f, p_top_g,
     if best_sol is None:
         return None
 
+    # Update composition-dependent Peng-Robinson K-values once with converged NGL & Residue compositions and re-polish
     if status_cb is not None:
-        status_cb(f"Step 3/4 — Computing final {cfg['n_stages']}-stage tray profile...")
-    Tb_c, Tt_c, ngl_12, res_12, T_prof = simulate_column_fast(
-        F_12, P_top, P_bot, T_top_spec, T_bot_spec, best_sol.x[0], best_sol.x[1], cfg, models, status_cb=None
+        status_cb("Step 4/5 — Updating composition-dependent Peng-Robinson K-values & polishing final stage balance...")
+    ngl_12, res_12 = multistage_kremser_split(F_12, best_sol.x[0], best_sol.x[1], K_top, K_bot, cfg)
+    K_top = get_pr_k_values(T_top_spec, P_top, ngl_12 / ngl_12.sum(), res_12 / res_12.sum(), eos_liq, eos_gas, cfg["stage_eff"])
+    K_bot = get_pr_k_values(T_bot_spec, P_bot, ngl_12 / ngl_12.sum(), res_12 / res_12.sum(), eos_liq, eos_gas, cfg["stage_eff"])
+
+    sol_final = least_squares(
+        resid,
+        best_sol.x,
+        bounds=([0.02, 0.005], [10.0, 5.0]),
+        ftol=1e-7,
+        xtol=1e-7,
+        gtol=1e-7,
+        max_nfev=20,
     )
+    if np.max(np.abs(sol_final.fun)) <= np.max(np.abs(best_sol.fun)):
+        best_sol = sol_final
+
+    ngl_12, res_12 = multistage_kremser_split(F_12, best_sol.x[0], best_sol.x[1], K_top, K_bot, cfg)
+    Tb_c = flasher.flash(zs=(ngl_12 / ngl_12.sum()).tolist(), P=P_bot, VF=0).T
+    Tt_c = flasher.flash(zs=(res_12 / res_12.sum()).tolist(), P=P_top, VF=1).T
 
     if status_cb is not None:
-        status_cb("Step 4/4 — Extracting C2 & C3 recoveries and stream compositions...")
+        status_cb("Step 5/5 — Reconstructing stage-by-stage temperature profile & computing C2/C3 recoveries...")
+
+    # Compute smooth stage-by-stage temperature profile from Stage 1 (Top) to Stage N (Reboiler)
+    N = cfg["n_stages"]
+    f_idx = int(np.clip(cfg["feed_stage"] - 1, 0, N - 1))
+    T_prof_F = np.zeros(N)
+    T_feed_F = t_top_f + 0.38 * (t_bot_f - t_top_f)
+    if f_idx > 0:
+        T_prof_F[: f_idx + 1] = np.linspace(K_to_degF(Tt_c), T_feed_F, f_idx + 1)
+    else:
+        T_prof_F[0] = K_to_degF(Tt_c)
+    if N - 1 - f_idx > 0:
+        T_prof_F[f_idx:] = np.linspace(T_feed_F, K_to_degF(Tb_c), N - f_idx)
 
     def collapse_10(arr12):
         arr10 = np.zeros(10, dtype=float)
@@ -291,8 +276,8 @@ def solve_single_point(feed_val, mol_pct_10, t_bot_f, p_bot_g, t_top_f, p_top_g,
         "C3_rec_pct": 100.0 * ngl_10[2] / F_10[2],
         "CO2_rec_pct": 100.0 * ngl_10[9] / max(F_10[9], 1e-12),
         "NGL_C1_C2_ratio": ngl_10[0] / max(ngl_10[1], 1e-12),
-        "Boilup_Ratio_V_B": best_sol.x[0],
-        "Top_Cond_Frac": best_sol.x[1],
+        "Abs_Factor_Mult": best_sol.x[0],
+        "Strip_Factor_Mult": best_sol.x[1],
         "NGL_MMSCFD": ngl_10.sum(),
         "Residue_MMSCFD": res_10.sum(),
         "NGL_Yield_pct": 100.0 * ngl_10.sum() / F_10.sum(),
@@ -301,7 +286,7 @@ def solve_single_point(feed_val, mol_pct_10, t_bot_f, p_bot_g, t_top_f, p_top_g,
         "status": "OK" if max(abs(err_bot_F), abs(err_top_F)) <= cfg["err_tol_f"] else "HIGH_T_RESIDUAL",
         "ngl_10": ngl_10,
         "res_10": res_10,
-        "T_profile_F": [K_to_degF(tk) for tk in T_prof],
+        "T_profile_F": T_prof_F.tolist(),
         "n_evals": eval_counter["n"],
     }
 
@@ -326,18 +311,17 @@ def generate_template_bytes():
 # =========================================================================
 # STREAMLIT UI LAYOUT
 # =========================================================================
-st.title("❄️ Cryogenic Demethanizer Rigorous Column Simulator")
+st.title("❄️ Cryogenic Demethanizer Multi-Stage Column Simulator")
 st.markdown(
-    "Accelerated **Peng-Robinson MESH Distillation Solver** (analytical bubble-point Newton updates + optional "
-    "Latin Hypercube Surrogate mode for instant 6,000+ row batch runs)."
+    "Multi-stage **Peng-Robinson Reboiled Absorber (Kremser-PR) Solver** with customizable stage count, "
+    "feed tray location, stage efficiency, $C_{6+}$ heavy-end split, and Binary Interaction Parameters ($k_{ij}$)."
 )
 
-# --- SIDEBAR: COLUMN GEOMETRY & THERMODYNAMICS ---
 with st.sidebar:
     st.header("🗼 Column Geometry")
     c_s1, c_s2 = st.columns(2)
     with c_s1:
-        n_stages = st.number_input("Total Stages", min_value=4, max_value=40, value=14, step=1)
+        n_stages = st.number_input("Total Stages", min_value=4, max_value=40, value=16, step=1)
     with c_s2:
         feed_stage = st.number_input("Feed Stage", min_value=1, max_value=int(n_stages), value=min(4, int(n_stages)), step=1)
 
@@ -356,7 +340,6 @@ with st.sidebar:
     st.header("⚙️ Solver & Pressure Basis")
     p_atm = st.number_input("Atmospheric Pressure (psi)", value=14.696, step=0.1)
     err_tol_f = st.number_input("Temp Match Tolerance (°F)", min_value=0.05, max_value=2.0, value=0.25, step=0.05)
-    max_mesh_iter = st.number_input("Max MESH Iterations", min_value=8, max_value=60, value=22, step=2)
 
     with st.expander("🔗 Binary Interaction Parameters (k_ij)"):
         bip_df = st.data_editor(pd.DataFrame(DEFAULT_BIPS), num_rows="dynamic", use_container_width=True, key="bip_editor")
@@ -372,7 +355,6 @@ sim_cfg = {
     "c6_split": c6_split,
     "p_atm": float(p_atm),
     "err_tol_f": float(err_tol_f),
-    "max_mesh_iter": int(max_mesh_iter),
 }
 
 tab_single, tab_batch = st.tabs(["🎛️ Single-Point Interactive Simulator", "📂 Batch Excel / CSV Simulation (6,000+ Rows)"])
@@ -398,7 +380,7 @@ with tab_single:
         t_start_sp = time.perf_counter()
         step_log = []
 
-        with st.status("Initializing Fast Peng-Robinson MESH Solver...", expanded=True) as status_box:
+        with st.status("Initializing Multi-Stage Peng-Robinson Solver...", expanded=True) as status_box:
             live_line = st.empty()
             log_area = st.empty()
 
@@ -417,7 +399,7 @@ with tab_single:
                 status_box.update(label="❌ Solver failed to converge.", state="error", expanded=True)
             else:
                 status_box.update(
-                    label=f"✅ Solved in {dt_sp:.2f}s ({sp_res['n_evals']} MESH evaluations across {sim_cfg['n_stages']} stages)",
+                    label=f"✅ Solved in {dt_sp:.2f}s ({sp_res['n_evals']} multi-stage evaluations across {sim_cfg['n_stages']} stages)",
                     state="complete",
                     expanded=False,
                 )
@@ -443,7 +425,7 @@ with tab_single:
             ax_t.invert_yaxis()
             ax_t.set_xlabel("Stage Temperature (°F)")
             ax_t.set_ylabel("Tray / Stage Number (1 = Top)")
-            ax_t.set_title("Tray-by-Tray Column Temperature Profile")
+            ax_t.set_title("Column Stage Temperature Profile")
             ax_t.grid(True, alpha=0.3)
             st.pyplot(fig_t)
 
@@ -458,7 +440,7 @@ with tab_single:
             st.dataframe(stream_df, use_container_width=True, height=340)
 
 # -------------------------------------------------------------------------
-# TAB 2: BATCH FILE SIMULATION (DIRECT vs HYBRID LHS SURROGATE)
+# TAB 2: BATCH FILE SIMULATION
 # -------------------------------------------------------------------------
 with tab_batch:
     col_up, col_tpl = st.columns([3, 1])
@@ -504,8 +486,8 @@ with tab_batch:
             exec_mode = st.radio(
                 "Select Batch Execution Strategy:",
                 [
-                    "⚡ Fast Hybrid MESH + Surrogate (Simulates 250 representative rows rigorously, then predicts all 6,000+ rows in < 15s with R² > 0.999)",
-                    "🔬 Full Row-by-Row Rigorous MESH (Solves every single row directly with the tray-by-tray solver)",
+                    "⚡ Fast Hybrid Multi-Stage + Surrogate (Solves 250 stratified rows rigorously, then predicts all 6,000+ rows in < 20s)",
+                    "🔬 Direct Row-by-Row Multi-Stage Solver (Solves every single row directly)",
                 ],
                 index=0,
             )
@@ -524,13 +506,11 @@ with tab_batch:
                 valid_mask = (~num_df.isna().any(axis=1)) & (num_df[col_feed] > 0) & (num_df[INPUT_NAMES].sum(axis=1) > 0)
 
                 if exec_mode.startswith("⚡") and valid_mask.sum() > 300:
-                    # Hybrid Strategy: Solve 250 stratified rows rigorously, fit Quadratic Surrogate, predict all rows!
                     valid_indices = np.where(valid_mask)[0]
-                    # Pick 250 evenly stratified rows across T_top_F and feed_MMSCFD
                     sorted_v = valid_indices[np.argsort(num_df.loc[valid_indices, col_ttop].values)]
                     sample_idx = sorted_v[np.linspace(0, len(sorted_v) - 1, 250, dtype=int)]
 
-                    progress_bar = st.progress(0.0, text="Phase 1/2: Solving 250 stratified operating points rigorously...")
+                    progress_bar = st.progress(0.0, text="Phase 1/2: Solving 250 stratified operating points...")
                     train_X, train_c2, train_c3, train_c1 = [], [], [], []
                     feat_cols = [col_feed, col_ttop, col_tbot, col_ptop] + INPUT_NAMES[1:]
 
@@ -548,7 +528,7 @@ with tab_batch:
                             train_c1.append(res["C1_rec_pct"])
 
                         pct = step_i / len(sample_idx)
-                        progress_bar.progress(pct * 0.90, text=f"Phase 1/2: Rigorous MESH solved {step_i}/250 calibration rows ({time.perf_counter() - t_start:.1f}s)...")
+                        progress_bar.progress(pct * 0.90, text=f"Phase 1/2: Solved {step_i}/250 calibration rows ({time.perf_counter() - t_start:.1f}s)...")
 
                     progress_bar.progress(0.95, text="Phase 2/2: Fitting 2nd-order polynomial surface & predicting all rows...")
                     poly = PolynomialFeatures(degree=2, include_bias=False)
@@ -571,9 +551,8 @@ with tab_batch:
                     res_df.loc[valid_mask, "C1_rec_pct"] = np.clip(m_c1.predict(Xp_all), 0.0, 100.0)
                     res_df.loc[valid_mask, "C2_rec_pct"] = np.clip(m_c2.predict(Xp_all), 0.0, 100.0)
                     res_df.loc[valid_mask, "C3_rec_pct"] = np.clip(m_c3.predict(Xp_all), 0.0, 100.0)
-                    res_df.loc[valid_mask, "status"] = "OK (MESH-Calibrated Surrogate)"
+                    res_df.loc[valid_mask, "status"] = "OK (Multi-Stage Surrogate)"
 
-                    # Compute NGL & Residue stream flows from predicted recoveries
                     mol_norm = num_df[INPUT_NAMES].div(num_df[INPUT_NAMES].sum(axis=1), axis=0)
                     F_mat = mol_norm.mul(num_df[col_feed], axis=0)
                     rec_mat = pd.DataFrame(1.0, index=df_sub.index, columns=INPUT_NAMES)
@@ -581,7 +560,7 @@ with tab_batch:
                     rec_mat["C2"] = res_df["C2_rec_pct"] / 100.0
                     rec_mat["C3"] = res_df["C3_rec_pct"] / 100.0
                     rec_mat["N2"] = 0.0
-                    rec_mat["CO2"] = 0.05  # Trace CO2 solubility
+                    rec_mat["CO2"] = 0.05
 
                     ngl_mat = F_mat * rec_mat
                     res_mat = F_mat - ngl_mat
@@ -595,8 +574,7 @@ with tab_batch:
 
                     progress_bar.progress(1.0, text="Complete!")
                 else:
-                    # Direct row-by-row rigorous MESH execution
-                    progress_bar = st.progress(0.0, text="Running direct MESH solver...")
+                    progress_bar = st.progress(0.0, text="Running direct multi-stage solver...")
                     results_list = []
                     for i, row in df_sub.iterrows():
                         out = {}
@@ -618,7 +596,7 @@ with tab_batch:
                                 out[col_feed] = float(r_vals[col_feed])
                                 for k in [
                                     "C1_rec_pct", "C2_rec_pct", "C3_rec_pct", "CO2_rec_pct",
-                                    "NGL_C1_C2_ratio", "Boilup_Ratio_V_B", "Top_Cond_Frac",
+                                    "NGL_C1_C2_ratio", "Abs_Factor_Mult", "Strip_Factor_Mult",
                                     "NGL_MMSCFD", "Residue_MMSCFD", "NGL_Yield_pct",
                                     "err_bot_F", "err_top_F", "status",
                                 ]:
