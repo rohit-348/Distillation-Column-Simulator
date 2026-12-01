@@ -91,6 +91,9 @@ cfg = {
 
 tab_single, tab_batch = st.tabs(["🎛️ Single-Point Calculator", "📂 Batch File Runner (.xlsx / .csv)"])
 
+# =========================================================================
+# TAB 1: SINGLE-POINT CALCULATOR (WITH FULL STREAM COMPOSITIONS & DIAGNOSTICS)
+# =========================================================================
 with tab_single:
     c1, c2, c3, c4, c5 = st.columns(5)
     sp_feed = c1.number_input("Feed Flow (MMSCFD)", value=185.0, step=5.0)
@@ -99,6 +102,7 @@ with tab_single:
     sp_ptop = c4.number_input("Top Pressure (psig)", value=254.0, step=1.0)
     sp_pbot = c5.number_input("Bottom Pressure (psig)", value=259.0, step=1.0)
 
+    st.markdown("**Inlet Gas Composition (mol%)**")
     comp_cols = st.columns(10)
     defaults = [79.40, 13.30, 4.30, 0.62, 1.15, 0.25, 0.24, 0.15, 0.40, 0.19]
     sp_comps = np.array([comp_cols[i].number_input(n, value=defaults[i], format="%.3f", key=f"c_{n}") for i, n in enumerate(NAMES)])
@@ -120,6 +124,8 @@ with tab_single:
     if "sp_best" in st.session_state:
         ((r2, r3), ngl, res, err), F = st.session_state["sp_best"]
         st.divider()
+
+        # Primary KPI Metrics
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("C2 Recovery", f"{r2*100:.2f}%")
         m2.metric("C3 Recovery", f"{r3*100:.2f}%")
@@ -127,6 +133,64 @@ with tab_single:
         m4.metric("NGL Flow", f"{ngl.sum():.2f} MMSCFD")
         m5.metric("Residue Flow", f"{res.sum():.2f} MMSCFD")
 
+        # Secondary Diagnostics Row
+        d1, d2, d3, d4, d5 = st.columns(5)
+        d1.metric("C1 Recovery to NGL", f"{100.0 * ngl[0] / F[0]:.4f}%")
+        d2.metric("NGL Yield (% of Feed)", f"{100.0 * ngl.sum() / F.sum():.2f}%")
+        d3.metric("Bottom Temp Error", f"{err[0] * 9.0 / 5.0:+.4f} °F")
+        d4.metric("Top Temp Error", f"{err[1] * 9.0 / 5.0:+.4f} °F")
+        d5.metric("Mass Balance Check", f"{ngl.sum() + res.sum() - F.sum():.2e}")
+
+        st.divider()
+
+        # Detailed Component Stream Table + Bar Chart
+        col_tbl, col_plt = st.columns([1.45, 1.0], gap="large")
+
+        with col_tbl:
+            st.subheader("📋 Product Stream Compositions & Component Flows")
+            stream_df = pd.DataFrame({
+                "Component": NAMES,
+                "Feed_Flow (MMSCFD)": np.round(F, 4),
+                "Feed (mol%)": np.round(100.0 * F / F.sum(), 3),
+                "NGL_Flow (MMSCFD)": np.round(ngl, 4),
+                "NGL (mol%)": np.round(100.0 * ngl / ngl.sum(), 3),
+                "Residue_Flow (MMSCFD)": np.round(res, 4),
+                "Residue (mol%)": np.round(100.0 * res / res.sum(), 3),
+                "NGL_Recovery (%)": np.round(100.0 * ngl / np.maximum(F, 1e-12), 2),
+            })
+            st.dataframe(stream_df, use_container_width=True, height=390, hide_index=True)
+
+            # Single-row download button for this operating point
+            sp_buf = io.BytesIO()
+            with pd.ExcelWriter(sp_buf, engine="openpyxl") as w:
+                stream_df.to_excel(w, index=False, sheet_name="Single_Point_Streams")
+            sp_buf.seek(0)
+            st.download_button(
+                label="⬇️ Download Single-Point Stream Table (.xlsx)",
+                data=sp_buf,
+                file_name="Single_Point_Demethanizer_Streams.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+        with col_plt:
+            st.subheader("📊 Product Composition Comparison")
+            fig, ax = plt.subplots(figsize=(6.2, 4.6))
+            x = np.arange(len(NAMES))
+            w = 0.38
+            ax.bar(x - w/2, 100.0 * ngl / ngl.sum(), width=w, label="NGL Product (mol%)", color="#0f766e")
+            ax.bar(x + w/2, 100.0 * res / res.sum(), width=w, label="Residue Gas (mol%)", color="#3b82f6")
+            ax.set_xticks(x)
+            ax.set_xticklabels(NAMES)
+            ax.set_ylabel("Mole Percent (mol%)")
+            ax.set_title("NGL vs. Residue Gas Composition")
+            ax.grid(axis="y", alpha=0.3)
+            ax.legend()
+            plt.tight_layout()
+            st.pyplot(fig)
+
+# =========================================================================
+# TAB 2: BATCH FILE RUNNER (.xlsx / .csv)
+# =========================================================================
 with tab_batch:
     up = st.file_uploader("Upload Input File (.xlsx or .csv)", type=["xlsx", "xls", "csv"])
     if up is not None:
@@ -172,13 +236,20 @@ with tab_batch:
                             "NGL_C1_C2_ratio": ngl[0] / ngl[1],
                             "NGL_MMSCFD_eq": ngl.sum(),
                             "Residue_MMSCFD": res.sum(),
+                            "NGL_pct_of_feed": 100.0 * ngl.sum() / F.sum(),
                             "err_bot_F": err[0] * 9.0 / 5.0,
                             "err_top_F": err[1] * 9.0 / 5.0,
+                            "balance_check": ngl.sum() + res.sum() - F.sum(),
                             "status": "OK" if max(abs(err[0]), abs(err[1])) <= (err_tol_f * 5.0 / 9.0) else "HIGH_T_RESIDUAL",
                         })
                         for n, a, b in zip(NAMES, ngl, res):
                             out[f"NGL_{n}"] = a
+                        for n, a, b in zip(NAMES, ngl, res):
                             out[f"RES_{n}"] = b
+                        for n, a in zip(NAMES, ngl):
+                            out[f"NGL_mol%_{n}"] = 100.0 * a / ngl.sum()
+                        for n, b in zip(NAMES, res):
+                            out[f"RES_mol%_{n}"] = 100.0 * b / res.sum()
                 rows.append(out)
                 if (i + 1) % max(1, len(df) // 100) == 0 or (i + 1) == len(df):
                     el = time.perf_counter() - t0
